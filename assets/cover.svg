@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 360" role="img" aria-label="Fintech Payments Platform, a DevOps case study by Abir Al Zubayer">
+  <rect width="1200" height="360" fill="#0b0d12"/>
+  <rect x="60" y="70" width="56" height="4" fill="#f4a300"/>
+  <g font-family="Segoe UI, Helvetica, Arial, sans-serif">
+    <text x="60" y="130" font-size="46" font-weight="700" fill="#ffffff">Fintech Payments Platform</text>
+    <text x="60" y="172" font-size="23" fill="#b6bdc9">A DevOps case study by Abir Al Zubayer</text>
+    <g fill="#141821" stroke="#39414f">
+      <rect x="60" y="234" width="180" height="62" rx="8"/>
+      <rect x="285" y="234" width="180" height="62" rx="8"/>
+      <rect x="510" y="234" width="180" height="62" rx="8"/>
+      <rect x="735" y="234" width="180" height="62" rx="8"/>
+      <rect x="960" y="234" width="180" height="62" rx="8" stroke="#f4a300"/>
+    </g>
+    <g font-size="17" text-anchor="middle" fill="#e8ebf0">
+      <text x="150" y="271">Discover</text>
+      <text x="375" y="271">Sandbox</text>
+      <text x="600" y="271">Secure</text>
+      <text x="825" y="271">Operate</text>
+      <text x="1050" y="271">Go-live gate</text>
+    </g>
+    <g stroke="#f4a300" stroke-width="2" fill="none">
+      <path d="M247 265h31m-8-6 8 6-8 6"/>
+      <path d="M472 265h31m-8-6 8 6-8 6"/>
+      <path d="M697 265h31m-8-6 8 6-8 6"/>
+      <path d="M922 265h31m-8-6 8 6-8 6"/>
+    </g>
+  </g>
+</svg>

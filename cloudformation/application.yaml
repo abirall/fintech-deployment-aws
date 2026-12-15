@@ -1,0 +1,362 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Application stack for the payments platform: App Runner service, RDS for
+  PostgreSQL Multi-AZ DB cluster, Secrets Manager, Parameter Store, KMS, IAM
+  and SNS alerts. The VPC, private subnets and NAT gateway are deployed
+  separately by network.yaml. Pass its outputs as the parameters below.
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: production
+
+  ContainerImageUri:
+    Type: String
+    Description: >
+      REQUIRED at deploy time. Must be a full digest reference, e.g.
+      <account>.dkr.ecr.<region>.amazonaws.com/payments-service@sha256:<digest>.
+      There is no default on purpose, so a mutable tag such as :latest is never deployed.
+    AllowedPattern: "^[0-9]{12}\\.dkr\\.ecr\\.[a-z0-9-]+\\.amazonaws\\.com/.+@sha256:[a-f0-9]{64}$"
+    ConstraintDescription: "Must be a digest-pinned ECR image URI (@sha256:...), not a mutable tag."
+
+  DbMasterUsername:
+    Type: String
+    Default: payments_admin
+    Description: Master username for the RDS cluster (administrative use only - not used by the application runtime)
+
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: From network.yaml Outputs > VpcId
+
+  PrivateSubnetAId:
+    Type: AWS::EC2::Subnet::Id
+    Description: From network.yaml Outputs > PrivateSubnetAId
+
+  PrivateSubnetBId:
+    Type: AWS::EC2::Subnet::Id
+    Description: From network.yaml Outputs > PrivateSubnetBId
+
+  PrivateSubnetCId:
+    Type: AWS::EC2::Subnet::Id
+    Description: From network.yaml Outputs > PrivateSubnetCId
+
+  ProviderWebhookPublicKey:
+    Type: String
+    Description: "Payment provider webhook public key as PEM on one line, with a literal backslash-n between lines"
+
+Resources:
+
+  ## KMS
+
+  SecretsKmsKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: "Customer-managed key for the payments platform: Secrets Manager entries and SNS alerts"
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: "AllowRootAccountFullAccess"
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:aws:iam::${AWS::AccountId}:root"
+            Action: "kms:*"
+            Resource: "*"
+
+  SecretsKmsKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub "alias/${EnvironmentName}-payments-secrets"
+      TargetKeyId: !Ref SecretsKmsKey
+
+  ## Secrets Manager
+
+  DbMasterCredentialsSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: /production/payments/db_credentials
+      Description: "RDS cluster master credentials - reserved for administrative/migration use only. NOT readable by the App Runner runtime role."
+      KmsKeyId: !Ref SecretsKmsKey
+      GenerateSecretString:
+        SecretStringTemplate: !Sub '{"username":"${DbMasterUsername}"}'
+        GenerateStringKey: "password"
+        ExcludeCharacters: '"@/\'
+        PasswordLength: 32
+
+  AppDbCredentialsSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: /production/payments/app_db_credentials
+      Description: "Least-privilege application DB credential for App Runner runtime. Placeholder password - must be synced with an actual least-privilege DB role created post-deployment."
+      KmsKeyId: !Ref SecretsKmsKey
+      GenerateSecretString:
+        SecretStringTemplate: '{"username":"payments_app"}'
+        GenerateStringKey: "password"
+        ExcludePunctuation: true
+        PasswordLength: 32
+
+  ProviderApiSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: /production/payments/provider/api_secret
+      Description: "Payment provider API secret - placeholder value, replace it after deployment"
+      KmsKeyId: !Ref SecretsKmsKey
+      SecretString: "PLACEHOLDER_REPLACE_ME"
+
+  ## SSM Parameter Store
+
+  ProviderWebhookPublicKeyParam:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /production/payments/webhook/public_key
+      Type: String
+      Value: !Ref ProviderWebhookPublicKey
+      Description: "Payment provider webhook verification public key (PEM format). Not secret - RSA signature verification."
+
+  ProductionEnvironmentParam:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /production/payments/config/environment
+      Type: String
+      Value: !Ref EnvironmentName
+      Description: "Non-secret environment identifier"
+
+  ## Security Groups
+
+  DbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: "Allow Postgres from App Runner VPC connector only"
+      VpcId: !Ref VpcId
+
+  AppRunnerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: "App Runner VPC connector - explicit egress only, no default allow-all"
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: "HTTPS to AWS service endpoints (Secrets Manager, SSM)"
+
+  DbSecurityGroupIngressFromAppRunner:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref DbSecurityGroup
+      IpProtocol: tcp
+      FromPort: 5432
+      ToPort: 5432
+      SourceSecurityGroupId: !Ref AppRunnerSecurityGroup
+      Description: "Postgres from App Runner connector"
+
+  AppRunnerSecurityGroupEgressToDb:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref AppRunnerSecurityGroup
+      IpProtocol: tcp
+      FromPort: 5432
+      ToPort: 5432
+      DestinationSecurityGroupId: !Ref DbSecurityGroup
+      Description: "Postgres to RDS cluster"
+
+  ## RDS - Multi-AZ DB CLUSTER (single resource, no separate instances)
+
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Production subnet group for the payments RDS cluster
+      SubnetIds:
+        - !Ref PrivateSubnetAId
+        - !Ref PrivateSubnetBId
+        - !Ref PrivateSubnetCId
+
+  RdsMonitoringRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: monitoring.rds.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonRDSEnhancedMonitoringRole
+
+  RdsAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${EnvironmentName}-payments-rds-alerts"
+      KmsMasterKeyId: !Ref SecretsKmsKey
+
+  RdsEventSubscription:
+    Type: AWS::RDS::EventSubscription
+    Properties:
+      SourceType: db-cluster
+      SourceIds:
+        - !Ref PaymentsDbCluster
+      EventCategories:
+        - failover
+        - failure
+        # - availability
+      SnsTopicArn: !Ref RdsAlertsTopic
+      Enabled: true
+
+  PaymentsDbCluster:
+    Type: AWS::RDS::DBCluster
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_162
+            comment: >
+              IAM database authentication is only supported for Aurora
+              clusters, not RDS Multi-AZ DB Clusters. This template uses a
+              Multi-AZ DB Cluster, so EnableIAMDatabaseAuthentication
+              cannot be set true on this resource type without the deploy
+              failing at the RDS API level.
+    Properties:
+      Engine: postgres
+      Port: 5432
+      EngineVersion: "16.10"
+      DBClusterIdentifier: payments-db-cluster-production
+      # Must be one of the local-NVMe-storage ("d") instance families -
+      # Multi-AZ DB Clusters do not support the plain db.r6g.* family.
+      DBClusterInstanceClass: db.r6gd.large
+      DatabaseName: payments_production
+      MasterUsername: !Sub "{{resolve:secretsmanager:${DbMasterCredentialsSecret}:SecretString:username}}"
+      MasterUserPassword: !Sub "{{resolve:secretsmanager:${DbMasterCredentialsSecret}:SecretString:password}}"
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VpcSecurityGroupIds:
+        - !Ref DbSecurityGroup
+      StorageEncrypted: true
+      KmsKeyId: !Ref SecretsKmsKey
+      BackupRetentionPeriod: 7
+      StorageType: io1
+      Iops: 1000
+      AllocatedStorage: 100
+      DeletionProtection: true
+      EnableCloudwatchLogsExports:
+        - postgresql
+      MonitoringInterval: 60
+      MonitoringRoleArn: !GetAtt RdsMonitoringRole.Arn
+      PerformanceInsightsEnabled: true
+      # No separate DBInstance resources - a Multi-AZ DB Cluster provisions
+      # its 1 writer + 2 reader instances automatically from
+      # DBClusterInstanceClass above. IAM database authentication is not
+      # supported for this cluster type (see Metadata checkov skip above).
+
+  ## IAM - two roles, two trust purposes
+
+  AppRunnerAccessRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: build.apprunner.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSAppRunnerServicePolicyForECRAccess
+
+  AppRunnerInstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: tasks.apprunner.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: PaymentsRuntimeSecretsReadOnly
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
+                  - !Ref ProviderApiSecret
+                  - !Ref AppDbCredentialsSecret
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:GetParameters
+                Resource:
+                  - !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ProviderWebhookPublicKeyParam}"
+                  - !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ProductionEnvironmentParam}"
+              - Effect: Allow
+                Action: kms:Decrypt
+                Resource: !GetAtt SecretsKmsKey.Arn
+
+  ## Networking - App Runner VPC connector
+
+  AppRunnerVpcConnector:
+    Type: AWS::AppRunner::VpcConnector
+    Properties:
+      VpcConnectorName: !Sub "${EnvironmentName}-payments-connector"
+      Subnets:
+        - !Ref PrivateSubnetAId
+        - !Ref PrivateSubnetBId
+        - !Ref PrivateSubnetCId
+      SecurityGroups:
+        - !Ref AppRunnerSecurityGroup
+
+  ## App Runner service
+
+  PaymentsService:
+    Type: AWS::AppRunner::Service
+    Properties:
+      ServiceName: !Sub "${EnvironmentName}-payments-service"
+      SourceConfiguration:
+        AuthenticationConfiguration:
+          AccessRoleArn: !GetAtt AppRunnerAccessRole.Arn
+        ImageRepository:
+          ImageIdentifier: !Ref ContainerImageUri
+          ImageRepositoryType: ECR
+          ImageConfiguration:
+            Port: "8080"
+            RuntimeEnvironmentVariables:
+              - Name: NODE_ENV
+                Value: production
+              - Name: PAYMENTS_DB_HOST
+                Value: !GetAtt PaymentsDbCluster.Endpoint.Address
+              - Name: PAYMENTS_DB_PORT
+                Value: !GetAtt PaymentsDbCluster.Endpoint.Port
+              - Name: PAYMENTS_DB_NAME
+                Value: payments_production
+            RuntimeEnvironmentSecrets:
+              - Name: PAYMENTS_DB_USER
+                Value: !Sub "${AppDbCredentialsSecret}:username::"
+              - Name: PAYMENTS_DB_PASSWORD
+                Value: !Sub "${AppDbCredentialsSecret}:password::"
+              - Name: PROVIDER_PRODUCTION_API_KEY
+                Value: !Ref ProviderApiSecret
+              - Name: PROVIDER_WEBHOOK_PUBLIC_KEY
+                Value: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ProviderWebhookPublicKeyParam}"
+      NetworkConfiguration:
+        EgressConfiguration:
+          EgressType: VPC
+          VpcConnectorArn: !GetAtt AppRunnerVpcConnector.VpcConnectorArn
+      InstanceConfiguration:
+        InstanceRoleArn: !GetAtt AppRunnerInstanceRole.Arn
+
+Outputs:
+  DbClusterEndpoint:
+    Value: !GetAtt PaymentsDbCluster.Endpoint.Address
+  DbClusterReaderEndpoint:
+    Value: !GetAtt PaymentsDbCluster.ReadEndpoint.Address
+  AppRunnerServiceUrl:
+    Value: !GetAtt PaymentsService.ServiceUrl
+  AccessRoleArn:
+    Value: !GetAtt AppRunnerAccessRole.Arn
+  InstanceRoleArn:
+    Value: !GetAtt AppRunnerInstanceRole.Arn
+  RdsAlertsTopicArn:
+    Value: !Ref RdsAlertsTopic
